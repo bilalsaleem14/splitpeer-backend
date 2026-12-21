@@ -16,7 +16,7 @@ from django_filters.rest_framework import DjangoFilterBackend
 from drf_yasg.utils import no_body, swagger_auto_schema
 
 from api.core.permissions import IsApprovedGroupMember, IsOwner
-from api.core.filters import GroupMemberFilter, UserFilter
+from api.core.filters import GroupFilter, GroupMemberFilter, UserFilter
 from api.core.mixin import DotsModelViewSet
 from api.core.utils import DotsValidationError
 
@@ -37,6 +37,8 @@ class GroupViewSet(DotsModelViewSet):
     serializer_create_class = GroupCreateSerializer
     queryset = Group.objects.all()
     permission_classes = [IsAuthenticated, IsOwner, IsApprovedGroupMember]
+    filter_backends = [DjangoFilterBackend]
+    filterset_class = GroupFilter
     permission_classes_by_action = {
         "default": [IsAuthenticated, IsOwner, IsApprovedGroupMember],
         "request_join": [IsAuthenticated],

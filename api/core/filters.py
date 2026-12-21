@@ -3,7 +3,7 @@ import django_filters
 from django.db.models import Q
 from django.contrib.auth import get_user_model
 
-from api.groups.models import GroupMember
+from api.groups.models import Group, GroupMember
 from api.expenses.models import Expense
 
 
@@ -29,6 +29,14 @@ class ExpenseFilter(django_filters.FilterSet):
     class Meta:
         model = Expense
         fields = ["group"]
+
+
+class GroupFilter(django_filters.rest_framework.FilterSet):
+    is_archived = django_filters.rest_framework.BooleanFilter()
+
+    class Meta:
+        model = Group
+        fields = ["is_archived"]
 
 
 class GroupMemberFilter(django_filters.FilterSet):
