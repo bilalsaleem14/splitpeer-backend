@@ -10,24 +10,42 @@ from rest_framework import serializers
 from api.core.utils import DotsValidationError
 from api.core.services.currency_service import CurrencyService
 
-from api.expenses.models import Expense, ExpenseSplit, ExpenseItem
+from api.expenses.models import Expense, ExpenseSplit, ExpenseItem, Settlement
 from api.groups.models import Group, GroupMember
 
 from api.groups.serializers import GroupMemberSerializer
 from api.categories.serializers import CategorySerializer
+from api.users.serializers import ShortUserSerializer
 
-from api.expenses.utils import create_expense_activity
+from api.expenses.utils import create_expense_activity, split_equally
+from api.groups.utils import lock_active_group
 
 
 User = get_user_model()
 
 
+class SettlementSerializer(serializers.ModelSerializer):
+    settled_by = ShortUserSerializer(read_only=True)
+
+    class Meta:
+        model = Settlement
+        fields = ["id", "amount", "settled_by", "created_at"]
+
+
+class SettleExpenseSerializer(serializers.Serializer):
+    amount = serializers.DecimalField(max_digits=9, decimal_places=2, min_value=Decimal("0.01"))
+    participant = serializers.IntegerField(required=False, min_value=1, help_text="Group member id. Defaults to your own share.")
+
+
 class ExpenseSplitSerializer(serializers.ModelSerializer):
     participant = GroupMemberSerializer(read_only=True)
+    remaining_amount = serializers.DecimalField(max_digits=9, decimal_places=2, read_only=True)
+    is_settled = serializers.BooleanField(read_only=True)
+    settlements = SettlementSerializer(many=True, read_only=True)
     
     class Meta:
         model = ExpenseSplit
-        fields = ["id", "participant", "amount", "percentage", "is_included"]
+        fields = ["id", "participant", "amount", "percentage", "is_included", "settled_amount", "remaining_amount", "is_settled", "settlements"]
 
 
 class ExpenseItemSerializer(serializers.ModelSerializer):
@@ -43,14 +61,20 @@ class ExpenseSerializer(serializers.ModelSerializer):
     category = CategorySerializer(read_only=True)
     splits = ExpenseSplitSerializer(source="expense_splits", many=True, read_only=True)
     items = ExpenseItemSerializer(many=True, read_only=True)
-    
+    is_settled = serializers.BooleanField(read_only=True)
+    can_edit = serializers.SerializerMethodField()
+
     class Meta:
         model = Expense
         fields = [
             "id", "group", "title", "amount", "currency", "amount_usd", "exchange_rate",
             "paid_by", "category", "notes", "split_type", "splits", "items",
-            "created_by", "created_at", "updated_at",
+            "is_settled", "can_edit", "created_by", "created_at", "updated_at",
         ]
+
+    def get_can_edit(self, obj):
+        user = getattr(self.context.get("request"), "user", None)
+        return bool(user and obj.created_by_id == user.id and not obj.group.is_archived and not obj.has_payments)
 
 
 class ExpenseSplitInputSerializer(serializers.Serializer):
@@ -107,13 +131,16 @@ class ExpenseCreateSerializer(serializers.ModelSerializer):
         
         if paid_by.group != group:
             raise DotsValidationError({"error": "Paid by member must belong to this group."})
-        
+
+        if paid_by.status == GroupMember.Status.LEFT:
+            raise DotsValidationError({"error": "Paid by member has left this group."})
+
         if split_type == Expense.SplitType.ITEMIZED:
             if not items:
                 raise DotsValidationError({"error": "At least one item is required for itemized split type."})
             
             assignee_ids = [i["assignee"] for i in items]
-            group_members = GroupMember.objects.filter(group=group, id__in=assignee_ids)
+            group_members = GroupMember.objects.filter(group=group, id__in=assignee_ids, status__in=GroupMember.ACTIVE_STATUSES)
             if group_members.count() != len(set(assignee_ids)):
                 raise DotsValidationError({"error": "All item assignees must belong to this group."})
 
@@ -127,9 +154,9 @@ class ExpenseCreateSerializer(serializers.ModelSerializer):
         if split_type in (Expense.SplitType.EQUAL, Expense.SplitType.PERCENTAGE):
             if not splits:
                 raise DotsValidationError({"error": "Splits are required for equal/percentage split types."})
-            
+
             group_member_ids = [s["participant"] for s in splits]
-            group_members = GroupMember.objects.filter(group=group, id__in=group_member_ids)
+            group_members = GroupMember.objects.filter(group=group, id__in=group_member_ids, status__in=GroupMember.ACTIVE_STATUSES)
             
             if group_members.count() != len(set(group_member_ids)):
                 raise DotsValidationError({"error": "All members in splits must belong to this group."})
@@ -165,6 +192,7 @@ class ExpenseCreateSerializer(serializers.ModelSerializer):
         items_data = validated_data.pop("items", [])
         group_members = validated_data.pop("_group_members", {})
         validated_data["created_by"] = self.context["request"].user
+        lock_active_group(validated_data["group"].pk)
 
         expense = Expense.objects.create(**validated_data)
 
@@ -202,13 +230,13 @@ class ExpenseCreateSerializer(serializers.ModelSerializer):
             included_splits = [s for s in splits_data if s["is_included"]]
             
             if expense.split_type == Expense.SplitType.EQUAL:
-                split_amount = expense.amount / len(included_splits)
+                shares = iter(split_equally(expense.amount, len(included_splits)))
                 for split_data in splits_data:
                     participant_id = split_data["participant"]
                     ExpenseSplit.objects.create(
                         expense=expense,
                         participant=group_members[participant_id],
-                        amount=split_amount if split_data["is_included"] else None,
+                        amount=next(shares) if split_data["is_included"] else None,
                         is_included=split_data["is_included"]
                     )
             
@@ -217,7 +245,7 @@ class ExpenseCreateSerializer(serializers.ModelSerializer):
                     participant_id = split_data["participant"]
                     if split_data["is_included"]:
                         percentage = split_data["percentage"]
-                        amount = (expense.amount * percentage) / Decimal("100")
+                        amount = ((expense.amount * percentage) / Decimal("100")).quantize(Decimal("0.01"))
                     else:
                         percentage = None
                         amount = None
@@ -284,7 +312,9 @@ class ExpenseUpdateSerializer(serializers.ModelSerializer):
             paid_by = attrs["paid_by"]
             if paid_by.group != group:
                 raise DotsValidationError({"error": "Paid by member must belong to this group."})
-        
+            if paid_by != instance.paid_by and paid_by.status == GroupMember.Status.LEFT:
+                raise DotsValidationError({"error": "Paid by member has left this group."})
+
         if split_type_changed:
             if split_type == Expense.SplitType.ITEMIZED and not attrs.get("items"):
                 raise DotsValidationError({"error": "Items are required when switching to itemized split type."})
@@ -578,6 +608,10 @@ class ExpenseUpdateSerializer(serializers.ModelSerializer):
                             s.amount = None
                             s.percentage = None
                         s.save()
+
+        # Someone who left settled up first, so an edit must not leave them owing again.
+        if ExpenseSplit.objects.outstanding().filter(expense=instance, participant__status=GroupMember.Status.LEFT).exists():
+            raise DotsValidationError({"error": "This change would leave a member who has left the group owing money."})
 
         new_splits = {s.participant_id: (s.amount.quantize(Decimal("0.01")) if s.amount is not None else None) for s in instance.expense_splits.all()}
         changed_members = {}

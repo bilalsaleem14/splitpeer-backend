@@ -1,5 +1,6 @@
 from django.conf import settings
 from django.core import signing
+from django.db import transaction
 from django.db.models import Sum
 from django.contrib.auth import get_user_model
 from django.utils import timezone
@@ -13,7 +14,7 @@ from api.core.validators import validate_image
 
 from api.friends.models import Friend
 from api.groups.models import Group, GroupMember
-from api.groups.utils import build_group_join_action_urls, get_user_group_membership, verify_group_join_token
+from api.groups.utils import build_group_join_action_urls, can_archive_group, create_group_member_activities, get_user_group_membership, lock_active_group, reactivate_left_members, try_lock_active_group, verify_group_join_token
 from api.currency.models import CurrencyDropDown
 
 from api.users.serializers import ShortUserSerializer, ImageSerializer
@@ -30,10 +31,11 @@ class GroupSerializer(serializers.ModelSerializer):
     currency = CurrencyDropDownSerializer(read_only=True)
     membership_status = serializers.SerializerMethodField()
     can_request_join = serializers.SerializerMethodField()
+    can_archive = serializers.SerializerMethodField()
 
     class Meta:
         model = Group
-        fields = ["id", "created_by", "name", "description", "thumbnail", "currency", "members_count", "total_expenses", "member_profile_pictures", "membership_status", "can_request_join"]
+        fields = ["id", "created_by", "name", "description", "thumbnail", "currency", "members_count", "total_expenses", "member_profile_pictures", "membership_status", "can_request_join", "is_archived", "archived_at", "can_archive"]
     
     def validate_currency(self, value):
         if not CurrencyDropDown.objects.filter(code=value).exists():
@@ -58,11 +60,14 @@ class GroupSerializer(serializers.ModelSerializer):
         member = get_user_group_membership(obj, user)
         return member.can_request_join() if member else False
 
+    def get_can_archive(self, obj):
+        return can_archive_group(obj, getattr(self.context.get("request"), "user", None))
+
     def get_members_count(self, obj):
         annotated_count = getattr(obj, "members_count_annotated", None)
         if annotated_count is not None:
             return annotated_count
-        return obj.members.exclude(user=obj.created_by).count()
+        return obj.members.filter(status__in=GroupMember.ACTIVE_STATUSES).exclude(user=obj.created_by).count()
 
     def get_total_expenses(self, obj):
         annotated_total = getattr(obj, "total_expenses_annotated", None)
@@ -72,7 +77,7 @@ class GroupSerializer(serializers.ModelSerializer):
         return total or 0.0
     
     def get_member_profile_pictures(self, obj):
-        members = obj.members.exclude(user=obj.created_by)[:5]
+        members = obj.members.filter(status__in=GroupMember.ACTIVE_STATUSES).exclude(user=obj.created_by)[:5]
         users = [m.user for m in members]
         return ImageSerializer(users, many=True, context=self.context).data
 
@@ -125,7 +130,7 @@ class GroupMemberCreateSerializer(serializers.ModelSerializer):
         model = GroupMember
         fields = ["group", "user"]
         validators = [
-            UniqueTogetherValidator(queryset=GroupMember.objects.all(), fields=['group', 'user'], message="User is already a member of this group.")
+            UniqueTogetherValidator(queryset=GroupMember.objects.filter(status__in=GroupMember.ACTIVE_STATUSES), fields=['group', 'user'], message="User is already a member of this group.")
         ]
     
     def validate(self, attrs):
@@ -136,7 +141,7 @@ class GroupMemberCreateSerializer(serializers.ModelSerializer):
         if group.created_by != request.user:
             raise DotsValidationError({"error": "Only group creator can add members."})
         
-        if GroupMember.objects.filter(group=group, user=user).exists():
+        if GroupMember.objects.filter(group=group, user=user, status__in=GroupMember.ACTIVE_STATUSES).exists():
             raise DotsValidationError({"error": "User is already a member of this group."})
         
         if user == group.created_by:
@@ -144,8 +149,18 @@ class GroupMemberCreateSerializer(serializers.ModelSerializer):
         
         if not Friend.objects.filter(created_by=request.user, member=user).exists():
             raise DotsValidationError({"error": "You can only add friends as group members."})
-        
+
         return attrs
+
+    @transaction.atomic
+    def create(self, validated_data):
+        group = validated_data["group"]
+        lock_active_group(group.pk)
+        reactivated = reactivate_left_members(group, [validated_data["user"].id])
+        if reactivated:
+            create_group_member_activities(reactivated, group.created_by)
+            return reactivated[0]
+        return super().create(validated_data)
 
 
 class GroupMemberBulkCreateSerializer(serializers.Serializer):
@@ -160,7 +175,7 @@ class GroupMemberBulkCreateSerializer(serializers.Serializer):
         if group.created_by != request.user:
             raise DotsValidationError({"error": "Only group creator can add members."})
 
-        existing_member_ids = set(GroupMember.objects.filter(group=group, user_id__in=user_ids).values_list("user_id", flat=True))
+        existing_member_ids = set(GroupMember.objects.filter(group=group, user_id__in=user_ids, status__in=GroupMember.ACTIVE_STATUSES).values_list("user_id", flat=True))
         friend_ids = set(Friend.objects.filter(created_by=request.user, member_id__in=user_ids).values_list("member_id", flat=True))
 
         errors = {}
@@ -185,8 +200,12 @@ class GroupMemberBulkCreateSerializer(serializers.Serializer):
     def create(self, validated_data):
         group = validated_data["group"]
         user_ids = validated_data["valid_user_ids"]
-        instances = [GroupMember(group=group, user_id=uid) for uid in user_ids]
-        return GroupMember.objects.bulk_create(instances)
+        with transaction.atomic():
+            lock_active_group(group.pk)
+            reactivated = reactivate_left_members(group, user_ids)
+            reactivated_ids = {member.user_id for member in reactivated}
+            instances = [GroupMember(group=group, user_id=uid) for uid in user_ids if uid not in reactivated_ids]
+            return reactivated + GroupMember.objects.bulk_create(instances)
 
 
 class GroupJoinRequestSerializer(serializers.Serializer):
@@ -194,6 +213,9 @@ class GroupJoinRequestSerializer(serializers.Serializer):
     def validate(self, attrs):
         request = self.context["request"]
         group = self.context["group"]
+
+        if group.is_archived:
+            raise DotsValidationError({"error": "This group is archived and is read-only."})
 
         if group.created_by_id == request.user.id:
             raise DotsValidationError({"error": "You already have access to this group."})
@@ -216,9 +238,11 @@ class GroupJoinRequestSerializer(serializers.Serializer):
         group = self.context["group"]
         member = self.validated_data["member"]
 
-        member.status = GroupMember.Status.PENDING
-        member.last_requested_at = timezone.now()
-        member.save(update_fields=["status", "last_requested_at", "updated_at"])
+        with transaction.atomic():
+            lock_active_group(group.pk)
+            member.status = GroupMember.Status.PENDING
+            member.last_requested_at = timezone.now()
+            member.save(update_fields=["status", "last_requested_at", "updated_at"])
 
         approve_url, reject_url = build_group_join_action_urls(request, member)
         send_group_join_request_email(creator=group.created_by, requester=request.user, group=group, approve_url=approve_url, reject_url=reject_url)
@@ -260,7 +284,26 @@ class GroupJoinRespondSerializer(serializers.Serializer):
         requester = member.user
         creator = group.created_by
 
-        if member.status != GroupMember.Status.PENDING:
+        is_approved = decision == "approve"
+        with transaction.atomic():
+            is_active = try_lock_active_group(group.pk)
+            member.refresh_from_db(fields=["status"])
+            is_processed = member.status != GroupMember.Status.PENDING
+            if is_active and not is_processed:
+                member.status = GroupMember.Status.APPROVED if is_approved else GroupMember.Status.REJECTED
+                member.responded_at = timezone.now()
+                member.save(update_fields=["status", "responded_at", "updated_at"])
+
+        if not is_active:
+            return {
+                "title": "Group Archived",
+                "creator_name": creator.fullname,
+                "callout": f"Archived — {group.name}",
+                "message": f"'{group.name}' has been archived and is read-only, so join requests can no longer be answered.",
+                "status_type": "info",
+            }
+
+        if is_processed:
             if member.status == GroupMember.Status.APPROVED:
                 callout = f"Already Approved — {group.name}"
                 msg = f"{requester.fullname} has already been approved to access '{group.name}'."
@@ -277,11 +320,6 @@ class GroupJoinRespondSerializer(serializers.Serializer):
                 "message": msg,
                 "status_type": member.status,
             }
-
-        is_approved = decision == "approve"
-        member.status = GroupMember.Status.APPROVED if is_approved else GroupMember.Status.REJECTED
-        member.responded_at = timezone.now()
-        member.save(update_fields=["status", "responded_at", "updated_at"])
 
         send_group_join_response_email(member_user=requester, creator=creator, group=group, is_approved=is_approved)
 

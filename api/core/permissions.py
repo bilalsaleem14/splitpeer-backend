@@ -40,11 +40,11 @@ class IsApprovedGroupMember(permissions.BasePermission):
     def has_permission(self, request, view):
         group_id = request.query_params.get("group")
         if group_id and str(group_id).isdigit():
-            group = Group.objects.prefetch_related("members").filter(pk=group_id, members__user=request.user).first()
+            group = Group.objects.prefetch_related("members").filter(pk=group_id, members__user=request.user, members__status__in=GroupMember.ACTIVE_STATUSES).first()
             if group and not is_approved_group_member(group, request.user):
                 return False
         elif getattr(view, "action", None) in ("list", "list_dropdown") and getattr(view, "basename", None) in ("expenses", "group_members"):
-            user_memberships = GroupMember.objects.filter(user=request.user)
+            user_memberships = GroupMember.objects.filter(user=request.user, status__in=GroupMember.ACTIVE_STATUSES)
             if user_memberships.exists() and not user_memberships.filter(status=GroupMember.Status.APPROVED).exists():
                 return False
         return True

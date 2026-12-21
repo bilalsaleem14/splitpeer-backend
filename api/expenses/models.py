@@ -35,6 +35,21 @@ class Expense(BaseModel):
     def __str__(self):
         return f"{self.title} - {self.amount} ({self.group.name})"
 
+    @property
+    def has_payments(self):
+        return any(split.settled_amount > 0 for split in self.expense_splits.all())
+
+    @property
+    def is_settled(self):
+        return all(split.is_settled for split in self.expense_splits.all())
+
+
+class ExpenseSplitQuerySet(models.QuerySet):
+
+    def outstanding(self):
+        """Shares that still owe money. The payer never owes anything on their own expense."""
+        return self.filter(is_included=True, amount__gt=models.F("settled_amount")).exclude(participant_id=models.F("expense__paid_by_id"))
+
 
 class ExpenseSplit(BaseModel):
     expense = models.ForeignKey(Expense, related_name="expense_splits", on_delete=models.CASCADE)
@@ -42,19 +57,45 @@ class ExpenseSplit(BaseModel):
     amount = models.DecimalField(max_digits=9, decimal_places=2, validators=[MinValueValidator(Decimal("0.50"))], null=True, blank=True)
     percentage = models.DecimalField(max_digits=5, decimal_places=2, validators=[MinValueValidator(Decimal("0.10")), MaxValueValidator(Decimal("100.00"))], null=True, blank=True)
     is_included = models.BooleanField(default=True)
-    
+    settled_amount = models.DecimalField(max_digits=9, decimal_places=2, default=Decimal("0.00"))
+
+    objects = ExpenseSplitQuerySet.as_manager()
+
     class Meta:
         unique_together = ("expense", "participant")
     
     def __str__(self):
         return f"{self.expense.title} - {self.participant.user.get_full_name()} ({self.get_display_value()})"
     
+    @property
+    def remaining_amount(self):
+        if not self.is_included or self.amount is None or self.participant_id == self.expense.paid_by_id:
+            return Decimal("0.00")
+        return max(self.amount - self.settled_amount, Decimal("0.00"))
+
+    @property
+    def is_settled(self):
+        return self.remaining_amount == 0
+
     def get_display_value(self):
         if self.expense.split_type == Expense.SplitType.PERCENTAGE and self.percentage:
             return f"{self.percentage}%"
         elif self.amount:
             return f"${self.amount}"
         return "N/A"
+
+
+class Settlement(BaseModel):
+    """A single payment towards a participant's share, in the group's currency."""
+    split = models.ForeignKey(ExpenseSplit, related_name="settlements", on_delete=models.CASCADE)
+    amount = models.DecimalField(max_digits=9, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))])
+    settled_by = models.ForeignKey(User, related_name="recorded_settlements", on_delete=models.SET_NULL, null=True)
+
+    class Meta:
+        ordering = ["id"]
+
+    def __str__(self):
+        return f"{self.amount} for {self.split_id}"
 
 
 class ExpenseItem(BaseModel):

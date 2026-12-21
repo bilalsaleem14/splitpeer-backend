@@ -3,6 +3,8 @@ from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from api.core.utils import DotsValidationError
+
 from .serializers import UnsyncDataSerializer
 from .services import OfflineSyncService
 
@@ -36,5 +38,7 @@ class SyncDataView(APIView):
 
             return Response(OfflineSyncService.serialize_sync_result(sync_result, session_id, request))
 
+        except DotsValidationError:
+            raise
         except Exception as e:
             return Response({"error": f"Failed to sync data: {str(e)}"}, status=500)

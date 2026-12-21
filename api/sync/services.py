@@ -3,6 +3,7 @@ from django.contrib.auth import get_user_model
 
 from api.core.otp_helper import send_invite_email
 from api.core.utils import DotsValidationError, get_or_create_user_by_email
+from api.groups.utils import lock_active_group
 from api.expenses.utils import create_expense_activity
 
 from api.groups.models import Group, GroupMember
@@ -278,11 +279,23 @@ class OfflineSyncService:
     # Get or create a GroupMember with APPROVED status for group creator and NOT_REQUESTED for others
     @staticmethod
     def get_or_create_group_member(group, member_user):
+        member = GroupMember.objects.filter(group=group, user=member_user).first()
+        if member:
+            return member, False
+        lock_active_group(group.pk)
         default_status = GroupMember.Status.APPROVED if member_user.id == group.created_by_id else GroupMember.Status.NOT_REQUESTED
         return GroupMember.objects.get_or_create(
             group=group, user=member_user,
             defaults={'group': group, 'user': member_user, 'status': default_status}
         )
+
+    # Get or create a member who is about to be put on a new expense, which members who left can't be
+    @staticmethod
+    def get_or_create_expense_member(group, member_user):
+        member, created = OfflineSyncService.get_or_create_group_member(group, member_user)
+        if member.status == GroupMember.Status.LEFT:
+            raise DotsValidationError({"error": f"{member_user.fullname} has left the group '{group.name}' and cannot be added to new expenses."})
+        return member, created
 
     @staticmethod
     def create_unsync_group_membership(membership_data, user, group_map):
@@ -313,9 +326,15 @@ class OfflineSyncService:
         if not group:
             raise DotsValidationError({"error": f"Group '{group_client_id}' not found"})
 
+        # Resending an expense that was already synced stays harmless, even once its group is archived
+        existing_expense = Expense.objects.filter(client_id=expense_data['client_id']).first()
+        if existing_expense:
+            return existing_expense, False
+        lock_active_group(group.pk)
+
         paid_by_user = OfflineSyncService.resolve_sync_user(expense_data['paid_by_email'], user)
 
-        paid_by_member, _ = OfflineSyncService.get_or_create_group_member(group, paid_by_user)
+        paid_by_member, _ = OfflineSyncService.get_or_create_expense_member(group, paid_by_user)
 
         category = None
         if expense_data.get('category'):
@@ -393,7 +412,7 @@ class OfflineSyncService:
         member_map = {}
         for participant_data in participants_data:
             p_user = OfflineSyncService.resolve_sync_user(participant_data['email'], user)
-            member, _ = OfflineSyncService.get_or_create_group_member(expense.group, p_user)
+            member, _ = OfflineSyncService.get_or_create_expense_member(expense.group, p_user)
             is_included = participant_data.get('is_included', True)
             if member.id not in member_map:
                 member_map[member.id] = (member, is_included)
@@ -439,7 +458,7 @@ class OfflineSyncService:
         member_map = {}
         for participant_data in participants_data:
             p_user = OfflineSyncService.resolve_sync_user(participant_data['email'], user)
-            member, _ = OfflineSyncService.get_or_create_group_member(expense.group, p_user)
+            member, _ = OfflineSyncService.get_or_create_expense_member(expense.group, p_user)
             percentage = participant_data.get('percentage')
             is_included = participant_data.get('is_included', True)
 
@@ -484,7 +503,7 @@ class OfflineSyncService:
             assignee_user = OfflineSyncService.resolve_sync_user(item_data['assignee_email'], user)
 
             if assignee_user.id not in member_cache:
-                member, _ = OfflineSyncService.get_or_create_group_member(expense.group, assignee_user)
+                member, _ = OfflineSyncService.get_or_create_expense_member(expense.group, assignee_user)
                 member_cache[assignee_user.id] = member
             else:
                 member = member_cache[assignee_user.id]
@@ -518,7 +537,7 @@ class OfflineSyncService:
             if 'email' in participant_data and 'assignee_email' not in participant_data:
                 p_user = OfflineSyncService.resolve_sync_user(participant_data['email'], user)
                 if p_user.id not in member_cache:
-                    member, _ = OfflineSyncService.get_or_create_group_member(expense.group, p_user)
+                    member, _ = OfflineSyncService.get_or_create_expense_member(expense.group, p_user)
                     member_cache[p_user.id] = member
                 else:
                     member = member_cache[p_user.id]

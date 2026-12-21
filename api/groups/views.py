@@ -3,6 +3,7 @@ from django.shortcuts import render
 from django.db import transaction
 from django.db.models import Q, Value, OuterRef, Subquery, When, IntegerField, Case
 from django.contrib.auth import get_user_model
+from django.utils import timezone
 
 from rest_framework import status
 from rest_framework.response import Response
@@ -12,6 +13,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.renderers import JSONRenderer, StaticHTMLRenderer
 
 from django_filters.rest_framework import DjangoFilterBackend
+from drf_yasg.utils import no_body, swagger_auto_schema
 
 from api.core.permissions import IsApprovedGroupMember, IsOwner
 from api.core.filters import GroupMemberFilter, UserFilter
@@ -24,7 +26,7 @@ from api.groups.models import Group, GroupMember
 from api.users.serializers import ShortUserSerializer
 from api.groups.serializers import GroupCreateSerializer, GroupJoinRequestSerializer, GroupJoinRespondSerializer, GroupMemberBulkCreateSerializer, GroupMemberCreateSerializer, GroupMemberSerializer, GroupSerializer
 
-from api.groups.utils import annotate_group_queryset, create_group_member_activities, filter_by_approved_group_member
+from api.groups.utils import annotate_group_queryset, can_archive_group, create_group_member_activities, filter_by_approved_group_member, get_user_group_membership, lock_active_group, remove_group_member
 
 
 User = get_user_model()
@@ -42,7 +44,7 @@ class GroupViewSet(DotsModelViewSet):
     }
 
     def get_queryset(self):
-        queryset = super().get_queryset().filter(Q(created_by=self.request.user) | Q(members__user=self.request.user))
+        queryset = super().get_queryset().filter(Q(created_by=self.request.user) | Q(members__user=self.request.user, members__status__in=GroupMember.ACTIVE_STATUSES))
         return annotate_group_queryset(queryset).distinct().order_by("-id")
 
     def get_object(self):
@@ -50,12 +52,45 @@ class GroupViewSet(DotsModelViewSet):
             return super().get_object()
         except Http404:
             raise Http404("Group not found.")
+
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        # Permissions first, then lock; the parent re-reads the group once it is locked.
+        lock_active_group(self.get_object().pk)
+        return super().update(request, *args, **kwargs)
+
+    @transaction.atomic
+    def perform_destroy(self, instance):
+        lock_active_group(instance.pk)
+        super().perform_destroy(instance)
+
+    @swagger_auto_schema(request_body=no_body)
+    @action(detail=True, methods=["POST"], url_path="archive")
+    def archive(self, request, pk=None):
+        with transaction.atomic():
+            lock_active_group(self.get_object().pk)
+            group = self.get_object()
+            if not can_archive_group(group, request.user):
+                raise DotsValidationError({"error": "A group can only be archived once it has at least one expense and every member has settled what they owe."})
+            group.is_archived = True
+            group.archived_at = timezone.now()
+            group.save(update_fields=["is_archived", "archived_at", "updated_at"])
+        return Response({"data": self.get_serializer(group).data}, status=status.HTTP_200_OK)
+
+    @swagger_auto_schema(request_body=no_body)
+    @action(detail=True, methods=["POST"], url_path="leave", permission_classes=[IsAuthenticated])
+    def leave(self, request, pk=None):
+        group = self.get_object()
+        if group.created_by_id == request.user.id:
+            raise DotsValidationError({"error": "The group creator cannot leave the group."})
+        remove_group_member(get_user_group_membership(group, request.user), removed_by=request.user)
+        return Response({"message": "You have left the group."}, status=status.HTTP_200_OK)
     
     @action(detail=True, methods=["GET"], url_path="non-member-friends", serializer_class=ShortUserSerializer)
     def non_member_friends(self, request, pk=None):
         group = self.get_object()
         friend_qs = Friend.objects.filter(created_by=request.user)
-        group_member_ids = group.members.values_list('user_id', flat=True)
+        group_member_ids = group.members.filter(status__in=GroupMember.ACTIVE_STATUSES).values_list('user_id', flat=True)
         non_member_friend_ids = friend_qs.exclude(member_id__in=group_member_ids).values_list('member_id', flat=True)
         latest_friend_subquery = Friend.objects.filter(created_by=request.user, member_id=OuterRef('pk')).order_by('-id').values('id')[:1]
         non_member_friends = User.objects.filter(id__in=non_member_friend_ids).annotate(friend_record_id=Subquery(latest_friend_subquery)).order_by('-friend_record_id')
@@ -97,10 +132,12 @@ class GroupViewSet(DotsModelViewSet):
 class GroupMemberViewSet(DotsModelViewSet):
     serializer_class = GroupMemberSerializer
     serializer_create_class = GroupMemberCreateSerializer
-    queryset = GroupMember.objects.all().select_related("user", "group").order_by("-id")
+    queryset = GroupMember.objects.filter(status__in=GroupMember.ACTIVE_STATUSES).select_related("user", "group").order_by("-id")
     permission_classes = [IsAuthenticated, IsApprovedGroupMember]
     filter_backends = [DjangoFilterBackend]
     filterset_class = GroupMemberFilter
+    # No PUT/PATCH: reassigning a membership would hand its debts and payments to someone else.
+    http_method_names = ["get", "post", "delete", "head", "options"]
     
     def get_queryset(self):
         queryset = filter_by_approved_group_member(super().get_queryset(), self.request, self.action)
@@ -108,7 +145,7 @@ class GroupMemberViewSet(DotsModelViewSet):
     
     def get_object(self):
         if self.request.method == "DELETE":
-            return get_object_or_404(GroupMember.objects.select_related("user", "group"), pk=self.kwargs["pk"])
+            return get_object_or_404(GroupMember.objects.filter(status__in=GroupMember.ACTIVE_STATUSES).select_related("user", "group"), pk=self.kwargs["pk"])
         return super().get_object()
     
     def destroy(self, request, *args, **kwargs):
@@ -121,7 +158,7 @@ class GroupMemberViewSet(DotsModelViewSet):
         if instance.user == group.created_by:
             raise DotsValidationError({"error": "Cannot remove group creator from the group."})
         
-        instance.delete()
+        remove_group_member(instance, removed_by=request.user)
         return Response(status=status.HTTP_204_NO_CONTENT)
     
     @action(detail=False, methods=["POST"], url_path="bulk-create", serializer_class=GroupMemberSerializer)

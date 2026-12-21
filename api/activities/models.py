@@ -15,6 +15,7 @@ class Activity(BaseModel):
         GROUP_MEMBER_ADD = "group_member_add"
         EXPENSE_CREATE = "expense_create"
         EXPENSE_UPDATE = "expense_update"
+        EXPENSE_SETTLE = "expense_settle"
     
     sender = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name="sent_notifications")
     receiver = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name="received_notifications")

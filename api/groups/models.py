@@ -19,6 +19,8 @@ class Group(BaseModel):
     description = models.TextField()
     thumbnail = models.ImageField(upload_to="group_thumbnails", default="default_group_thumbnail.jpg")
     currency = models.ForeignKey(CurrencyDropDown, on_delete=models.PROTECT, related_name="groups")
+    is_archived = models.BooleanField(default=False)
+    archived_at = models.DateTimeField(null=True, blank=True)
 
     def __str__(self):
         return f"{self.name} -> {self.created_by}"
@@ -30,6 +32,10 @@ class GroupMember(BaseModel):
         PENDING = "pending", "Pending"
         APPROVED = "approved", "Approved"
         REJECTED = "rejected", "Rejected"
+        LEFT = "left", "Left"
+
+    # Everyone still in the group. Members who left keep their row so past expenses and payments survive.
+    ACTIVE_STATUSES = (Status.NOT_REQUESTED, Status.PENDING, Status.APPROVED, Status.REJECTED)
 
     group = models.ForeignKey(Group, related_name="members", on_delete=models.CASCADE)
     user = models.ForeignKey(User, related_name="group_memberships", on_delete=models.CASCADE)
@@ -44,7 +50,7 @@ class GroupMember(BaseModel):
         return f"{self.user} in {self.group.name}"
 
     def can_request_join(self):
-        if self.user_id == self.group.created_by_id:
+        if self.user_id == self.group.created_by_id or self.group.is_archived:
             return False
         if self.status == self.Status.APPROVED:
             return False
