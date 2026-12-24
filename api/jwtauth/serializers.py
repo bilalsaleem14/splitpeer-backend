@@ -6,6 +6,7 @@ from django.db import transaction
 from django.contrib.auth import get_user_model
 
 from rest_framework import serializers
+from rest_framework.validators import UniqueValidator
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework_simplejwt.tokens import RefreshToken, TokenError
 from rest_framework.exceptions import AuthenticationFailed
@@ -36,7 +37,8 @@ class OTPSerializer(serializers.Serializer):
         
         if not user.exists() and otp_type == OTP.Type.FORGOT:
             raise DotsValidationError({"email": [f"This email is not registered"]})
-        if user.exists() and otp_type in [OTP.Type.CREATE, OTP.Type.CHANGE]:
+        is_sign_up_of_invited_user = otp_type == OTP.Type.CREATE and user.exists() and user.first().is_unclaimed
+        if user.exists() and otp_type in [OTP.Type.CREATE, OTP.Type.CHANGE] and not is_sign_up_of_invited_user:
             raise DotsValidationError({"email": [f"User with this email already exists."]})
         if user.exists() and SocialAccount.objects.filter(user=user.first()).exists() and otp_type == OTP.Type.FORGOT:
             raise DotsValidationError({"email": [f"Cannot reset password for social accounts"]})
@@ -75,6 +77,8 @@ class VerifyOTPSerializer(serializers.Serializer):
 
 
 class UserCreateSerializer(serializers.ModelSerializer):
+    # An email that was only invited so far can still be signed up
+    email = serializers.EmailField(max_length=254, validators=[UniqueValidator(queryset=User.objects.exclude(is_invited_user=True, is_active=False), message="user with this email already exists.", lookup="iexact")])
     confirm_password = serializers.CharField(write_only=True, required=True)
     password = serializers.CharField(write_only=True, required=True, validators=[PasswordValidator.validate_all])
     verification_token = serializers.CharField(required=True, write_only=True)
@@ -106,10 +110,24 @@ class UserCreateSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         validated_data.pop("verification_token")
         with transaction.atomic():
+            invited_user = User.objects.filter(email__iexact=validated_data["email"], is_invited_user=True, is_active=False).first()
+            if invited_user:
+                return self.claim_invited_user(invited_user, validated_data)
             user = super(UserCreateSerializer, self).create(validated_data)
             user.set_password(validated_data["password"])
             user.save(update_fields=["password"])
             return user
+
+    # Turn the account made by the invitation into a normal one, keeping its friends, groups and expenses.
+    def claim_invited_user(self, user, validated_data):
+        user.fullname = validated_data["fullname"]
+        if "profile_picture" in validated_data:
+            user.profile_picture = validated_data["profile_picture"]
+        user.set_password(validated_data["password"])
+        user.is_active = True
+        user.is_invited_user = False
+        user.save()
+        return user
 
 
 class UserUpdateSerializer(serializers.ModelSerializer):

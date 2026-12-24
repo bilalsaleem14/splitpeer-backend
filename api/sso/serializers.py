@@ -1,6 +1,8 @@
+import logging
 from datetime import datetime
 
 from django.contrib.auth import get_user_model
+from django.db import transaction
 
 from rest_framework import serializers
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -12,8 +14,11 @@ from api.core.utils import DotsValidationError
 
 from api.jwtauth.serializers import UserSerializer
 
+from api.sso.adaptor import save_social_picture
+
 
 User = get_user_model()
+logger = logging.getLogger(__name__)
 
 
 class SocialLoginSerializer(serializers.Serializer):
@@ -33,6 +38,27 @@ class SocialLoginSerializer(serializers.Serializer):
                 raise DotsValidationError({"error": "An account already exists with this email address. Please sign in with your credentials."})
         except User.DoesNotExist:
             pass
+
+    # Return the account made when this email was invited, if the provider confirms the email belongs to this person.
+    def get_invited_user(self, login):
+        user = User.objects.filter(email__iexact=login.user.email).first()
+        is_verified = any(address.verified and address.email.lower() == login.user.email.lower() for address in login.email_addresses)
+        return user if user and user.is_unclaimed and is_verified else None
+
+    # Turn the invited account into a normal one, keeping its friends, groups and expenses.
+    def claim_invited_user(self, request, login, user):
+        with transaction.atomic():
+            user.fullname = login.account.extra_data.get("name") or user.fullname
+            user.set_unusable_password()
+            user.is_active = True
+            user.is_invited_user = False
+            user.last_login = datetime.now()
+            login.connect(request, user)
+        try:
+            save_social_picture(user, login.account.extra_data)
+        except Exception as e:
+            logger.warning(f"Could not save the profile picture of an invited user: {e}")
+        return user
 
     def save(self, adapter_class, request, callback_url="/"):
         data = self.validated_data
@@ -55,6 +81,10 @@ class SocialLoginSerializer(serializers.Serializer):
         except Exception as e:
             raise DotsValidationError({"error": e})
         
+        invited_user = self.get_invited_user(login)
+        if invited_user:
+            return self.claim_invited_user(request, login, invited_user)
+
         self.validate_existing_user(login.user)
 
         try:

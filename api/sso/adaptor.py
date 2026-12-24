@@ -26,6 +26,14 @@ def extract_picture_url(extra):
     return extra.get("picture", {}).get("data", {}).get("url")
 
 
+def save_social_picture(user, extra):
+    profile_picture = extract_picture_url(extra)
+    if profile_picture:
+        response = requests.get(profile_picture)
+        if response.status_code == 200:
+            user.profile_picture.save(f"{user.fullname}_picture.jpg", ContentFile(response.content), save=True)
+
+
 class CustomSocialAdapter(DefaultSocialAccountAdapter):
 
     def populate_user(self, request, sociallogin, data):
@@ -39,12 +47,7 @@ class CustomSocialAdapter(DefaultSocialAccountAdapter):
         try:
             social_account = SocialAccount.objects.get(user=user)
             user.fullname = social_account.extra_data.get("name", "")
-            profile_picture = None
-            profile_picture = extract_picture_url(social_account.extra_data)
-            if profile_picture:
-                response = requests.get(profile_picture)
-                if response.status_code == 200:
-                    user.profile_picture.save(f"{user.fullname}_picture.jpg", ContentFile(response.content), save=True)
+            save_social_picture(user, social_account.extra_data)
         except Exception:
             raise DotsValidationError({"error": "Failed to save extra details."})
         

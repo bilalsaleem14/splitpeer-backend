@@ -1,9 +1,14 @@
-from django.http import Http404
+from urllib.parse import urlencode
+
+from django.conf import settings
+from django.http import Http404, HttpResponseRedirect
 from django.shortcuts import render
 from django.db import transaction
 from django.db.models import Q, Value, OuterRef, Subquery, When, IntegerField, Case
 from django.contrib.auth import get_user_model
 from django.utils import timezone
+from django.views.decorators.cache import never_cache
+from django.views.decorators.http import require_safe
 
 from rest_framework import status
 from rest_framework.response import Response
@@ -24,12 +29,28 @@ from api.friends.models import Friend
 from api.groups.models import Group, GroupMember
 
 from api.users.serializers import ShortUserSerializer
-from api.groups.serializers import GroupCreateSerializer, GroupJoinRequestSerializer, GroupJoinRespondSerializer, GroupMemberBulkCreateSerializer, GroupMemberCreateSerializer, GroupMemberSerializer, GroupSerializer
+from api.groups.serializers import GroupCreateSerializer, GroupInvitationAcceptSerializer, GroupJoinRequestSerializer, GroupJoinRespondSerializer, GroupMemberBulkCreateSerializer, GroupMemberCreateSerializer, GroupMemberSerializer, GroupSerializer
 
 from api.groups.utils import annotate_group_queryset, can_archive_group, create_group_member_activities, filter_by_approved_group_member, get_user_group_membership, lock_active_group, remove_group_member
 
 
 User = get_user_model()
+
+
+# Where a group invitation link leads when the app is not installed; an installed app opens the link itself.
+# It never gives access to the group, because email scanners open links too.
+@never_cache
+@require_safe
+def group_invitation(request, token):
+    # The Play Store hands the referrer to the app after installing, which lets it open the group without a second tap.
+    play_store_url = f"{settings.PLAY_STORE_URL}&{urlencode({'referrer': urlencode({'invite_token': token})})}"
+    user_agent = request.headers.get("User-Agent", "").lower()
+
+    if "android" in user_agent:
+        return HttpResponseRedirect(play_store_url)
+    if any(device in user_agent for device in ("iphone", "ipad", "ipod")):
+        return HttpResponseRedirect(settings.APP_STORE_URL)
+    return render(request, "group_invitation_page.html", {"play_store_url": play_store_url, "app_store_url": settings.APP_STORE_URL})
 
 
 class GroupViewSet(DotsModelViewSet):
@@ -111,6 +132,15 @@ class GroupViewSet(DotsModelViewSet):
         member = serializer.save()
         output_serializer = self.get_serializer(member, context=self.get_serializer_context())
         return Response({"message": "Request to join the group has been sent to the group creator.", "data": output_serializer.data}, status=status.HTTP_200_OK)
+
+    @swagger_auto_schema(request_body=GroupInvitationAcceptSerializer)
+    @action(detail=False, methods=["POST"], url_path="invitations/accept", permission_classes=[IsAuthenticated])
+    def accept_invitation(self, request):
+        serializer = GroupInvitationAcceptSerializer(data=request.data, context={"request": request})
+        serializer.is_valid(raise_exception=True)
+        member = serializer.save()
+        group = self.get_queryset().get(pk=member.group_id)
+        return Response({"data": self.get_serializer(group).data}, status=status.HTTP_200_OK)
 
     @action(detail=False, methods=["GET"], url_path="join-request/respond", permission_classes=[AllowAny], renderer_classes=[JSONRenderer, StaticHTMLRenderer])
     def respond_join_request(self, request):

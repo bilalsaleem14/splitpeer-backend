@@ -46,6 +46,11 @@ class User(AbstractUser):
 
     objects = UserManager()
 
+    # True for the account made when someone was invited by email, until that person signs up or logs in.
+    @property
+    def is_unclaimed(self):
+        return self.is_invited_user and not self.is_active
+
     def clean(self):
         super().clean()
 

@@ -13,7 +13,9 @@ from api.core.utils import DotsValidationError
 from api.core.validators import validate_image
 
 from api.friends.models import Friend
+from api.groups.invitations import get_invited_member
 from api.groups.models import Group, GroupMember
+from api.groups.tasks import queue_group_invitations
 from api.groups.utils import build_group_join_action_urls, can_archive_group, create_group_member_activities, get_user_group_membership, lock_active_group, reactivate_left_members, try_lock_active_group, verify_group_join_token
 from api.currency.models import CurrencyDropDown
 
@@ -159,8 +161,11 @@ class GroupMemberCreateSerializer(serializers.ModelSerializer):
         reactivated = reactivate_left_members(group, [validated_data["user"].id])
         if reactivated:
             create_group_member_activities(reactivated, group.created_by)
-            return reactivated[0]
-        return super().create(validated_data)
+            member = reactivated[0]
+        else:
+            member = super().create(validated_data)
+        queue_group_invitations([member])
+        return member
 
 
 class GroupMemberBulkCreateSerializer(serializers.Serializer):
@@ -205,7 +210,9 @@ class GroupMemberBulkCreateSerializer(serializers.Serializer):
             reactivated = reactivate_left_members(group, user_ids)
             reactivated_ids = {member.user_id for member in reactivated}
             instances = [GroupMember(group=group, user_id=uid) for uid in user_ids if uid not in reactivated_ids]
-            return reactivated + GroupMember.objects.bulk_create(instances)
+            members = reactivated + GroupMember.objects.bulk_create(instances)
+            queue_group_invitations(members)
+            return members
 
 
 class GroupJoinRequestSerializer(serializers.Serializer):
@@ -246,6 +253,42 @@ class GroupJoinRequestSerializer(serializers.Serializer):
 
         approve_url, reject_url = build_group_join_action_urls(request, member)
         send_group_join_request_email(creator=group.created_by, requester=request.user, group=group, approve_url=approve_url, reject_url=reject_url)
+        return member
+
+
+class GroupInvitationAcceptSerializer(serializers.Serializer):
+    token = serializers.CharField(required=True)
+
+    def validate(self, attrs):
+        member = get_invited_member(attrs["token"])
+        if not member:
+            raise DotsValidationError({"error": "This invitation link is no longer valid."})
+
+        if member.user_id != self.context["request"].user.id:
+            raise DotsValidationError({"error": "This invitation was sent to another email. Please log in with the email that received it."})
+
+        attrs["member"] = member
+        return attrs
+
+    # The creator added this member, so using the link gives access without asking the creator again.
+    @transaction.atomic
+    def save(self, **kwargs):
+        member = self.validated_data["member"]
+        is_active = try_lock_active_group(member.group_id)
+        member.refresh_from_db(fields=["status"])
+
+        if member.status == GroupMember.Status.APPROVED:
+            return member
+        if member.status == GroupMember.Status.LEFT:
+            raise DotsValidationError({"error": "This invitation link is no longer valid."})
+        if member.status == GroupMember.Status.REJECTED:
+            raise DotsValidationError({"error": "The group creator has declined your request to join this group."})
+        if not is_active:
+            raise DotsValidationError({"error": "This group is archived and is read-only."})
+
+        member.status = GroupMember.Status.APPROVED
+        member.responded_at = timezone.now()
+        member.save(update_fields=["status", "responded_at", "updated_at"])
         return member
 
 

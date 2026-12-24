@@ -20,10 +20,12 @@ from django.conf import settings
 from django.conf.urls.static import static
 
 from api.core.swagger.swagger_conf import schema_view
+from api.groups.views import group_invitation
 
 urlpatterns = [
     path('admin/', admin.site.urls),
     path("api/", include("api.urls")),
+    path("invite/<str:token>", group_invitation, name="group_invitation"),
     path("", schema_view.with_ui("swagger", cache_timeout=0), name="schema-swagger-ui"),
 ]
 

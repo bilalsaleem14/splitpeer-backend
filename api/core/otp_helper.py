@@ -94,6 +94,17 @@ def send_invite_email(email, inviter, group_name=None):
         print(f"Failed to send invite email: {e}")
 
 
+# Send a group member the link that opens their group
+def send_group_invitation_email(member, inviter, group, invitation_link):
+    try:
+        email_subject = f"{inviter.fullname} added you to '{group.name}' on WhoSplit!"
+        context_obj = {"inviter_name": inviter.fullname, "member_email": member.user.email, "group_name": group.name, "invitation_link": invitation_link}
+        # A line break in a name would make the subject invalid
+        send_html_email(subject=" ".join(email_subject.split()), recipient_list=[member.user.email], template_name="email_templates/group_invitation.html", context_obj=context_obj)
+    except Exception as e:
+        print(f"Failed to send group invitation email: {e}")
+
+
 # Send group join/access request email with Approve/Reject links to the group creator
 def send_group_join_request_email(creator, requester, group, approve_url, reject_url):
     try:

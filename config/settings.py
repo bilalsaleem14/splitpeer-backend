@@ -255,6 +255,12 @@ GET_CURRENCY_MINUTE = env.int("GET_CURRENCY_MINUTE", default=0)
 # Cooldown in minutes before a rejected or pending group join request can be sent again (0 = no cooldown).
 GROUP_JOIN_REQUEST_COOLDOWN_MINUTES = env.int("GROUP_JOIN_REQUEST_COOLDOWN_MINUTES", default=0)
 
+# Domain of the group invitation links, e.g. https://api.whosplit.com. It must be the domain that serves assetlinks.json
+# and apple-app-site-association. Invitation emails are not sent while it is empty.
+INVITE_BASE_URL = env.str("INVITE_BASE_URL", default="").rstrip("/")
+PLAY_STORE_URL = env.str("PLAY_STORE_URL", default="https://play.google.com/store/apps/details?id=com.whosplit.app")
+APP_STORE_URL = env.str("APP_STORE_URL", default="https://apps.apple.com/app/id6816721815")
+
 temporary_password = env.str("TEMPORARY_PASSWORD")
 
 CONTENT_VISIBILITY = env.bool("CONTENT_VISIBILITY", default=False)
